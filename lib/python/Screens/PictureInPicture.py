@@ -220,10 +220,25 @@ class PictureInPicture(Screen):
 				if not config.usage.hide_zap_errors.value:
 					Toast.instance.showToast("PiP...\n" + _("Connected transcoding, limit - no PiP!"), Toast.TYPE_ERROR, 5, replaceId="ZapPipError")
 				return 0
-			if ref.toString().startswith("4097"):  # Change to service type 1 and try to play a stream as type 1
-				ref = eServiceReference("1" + ref.toString()[4:])
-			self.session.nav.pnav.setPiPService(ref)
-			if not self.isPlayableForPipService(ref):
+			mp3Service = None
+			if ref.type == eServiceReference.idServiceMP3:
+				# The second decoder of VU+ only plays from the demux. The video sink of Dream One/Two has no second decoder.
+				if BoxInfo.getItem("brand") != "vuplus" and not BoxInfo.getItem("DreamOneTwo"):
+					mp3Service = eServiceCenter.getInstance().play(ref)
+					if mp3Service and mp3Service.setTarget(1, True):
+						mp3Service = None
+					if mp3Service:
+						self.pipservice = None  # Release decoder 1 before starting the new service.
+						if mp3Service.start():
+							mp3Service = None
+							self.currentService = None
+							self.currentServiceReference = None
+							self.isCurrentStreamRelay = False
+							self.session.nav.pnav.clearPiPService()
+				if not mp3Service:  # Change to service type 1 and try to play a stream as type 1.
+					ref = eServiceReference(ref)
+					ref.type = eServiceReference.idDVB
+			if not mp3Service and not self.isPlayableForPipService(ref):
 				is_sr = self.isCurrentStreamRelay
 				if is_sr:
 					if self.pipservice:
@@ -233,18 +248,21 @@ class PictureInPicture(Screen):
 					Toast.instance.showToast(_("No free tuner!"), Toast.TYPE_ERROR, 5, replaceId="ZapPipError")
 				return 0 if not is_sr else 2
 			print("[PictureInPicture] playing pip service", ref and ref.toString())
-			self.pipservice = eServiceCenter.getInstance().play(ref)
-			if self.pipservice and not self.pipservice.setTarget(1, True):
+			self.pipservice = mp3Service or eServiceCenter.getInstance().play(ref)
+			if self.pipservice and not mp3Service:
+				if self.pipservice.setTarget(1, True) or self.pipservice.start():
+					self.pipservice = None
+			if self.pipservice:
+				self.session.nav.pnav.setPiPService(ref)
 				if hasattr(self, "dishpipActive") and self.dishpipActive is not None:
 					self.dishpipActive.startPiPService(ref)
-				self.pipservice.start()
 				self.currentService = service
 				self.currentServiceReference = ref
-				if ref and ref.getIsStreamRelay():
-					self.isCurrentStreamRelay = True
+				self.isCurrentStreamRelay = ref.getIsStreamRelay()
 				return 1
 			else:
-				self.pipservice = None
+				self.session.nav.pnav.clearPiPService()
+				self.isCurrentStreamRelay = False
 				self.currentService = None
 				self.currentServiceReference = None
 				if not config.usage.hide_zap_errors.value:
