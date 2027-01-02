@@ -284,6 +284,7 @@ class CCcamLineEdit(Setup):
 	def __init__(self, session, line):
 		self.line = line
 		self.isNew = line in ("newC", "newN")
+		self.isDisabled = line.startswith("#")
 		self.extras = []
 		self.deskey = "0102030405060708091011121314"
 		self.domain = "address.dyndns.org"
@@ -295,7 +296,7 @@ class CCcamLineEdit(Setup):
 		elif line == "newN":
 			self.protocol = "N:"
 		else:
-			mysel = self.line.split()
+			mysel = self.line.lstrip("#").split()
 			self.protocol = mysel[0]
 			self.domain = mysel[1]
 			self.port = int(mysel[2])
@@ -319,48 +320,64 @@ class CCcamLineEdit(Setup):
 		self.setTitle(_("CCcam Line Editor"))
 		if not self.isNew:
 			self["key_yellow"] = StaticText(_("Remove"))
+			self["key_blue"] = StaticText(_("Enable") if self.isDisabled else _("Disable"))
 			self["cccameditactions"] = HelpableActionMap(self, ["ColorActions"], {
-				"yellow": (self.keyRemove, _("Remove the Line from CCcam.cfg"))
+				"yellow": (self.keyRemove, _("Remove the Line from CCcam.cfg")),
+				"blue": (self.keyToggle, _("Enable or disable the line"))
 			}, prio=1, description=_("CCcam Line Edit Actions"))
 
 	def keySave(self):
 		# TODO isChanged is always true
-		if self.isNew or self["config"].isChanged():
-			elements = [
-				config.cccamlineedit.protocol.value,
-				config.cccamlineedit.domain.value,
-				str(config.cccamlineedit.port.value),
-				config.cccamlineedit.username.value,
-				config.cccamlineedit.password.value
-			]
-			newline = " ".join(elements)
-			if config.cccamlineedit.protocol.value == "N:":
-				des = config.cccamlineedit.deskey.value.replace(" ", "")
-				if not fullmatch(r"[0-9a-fA-F]{28}", des):
-					self.session.open(MessageBox, _("The DES key must have 28 hexadecimal digits!"), MessageBox.TYPE_ERROR)
-					return
-				des = " ".join([des[x:x + 2] for x in range(0, len(des), 2)])
-				# N: 127.0.0.1 10000 dummy dummy 01 02 03 04 05 06 07 08 09 10 11 12 13 14
-				newline = "%s %s" % (newline, des)
-			if self.extras and config.cccamlineedit.protocol.value == self.protocol:
-				newline = "%s %s" % (newline, " ".join(self.extras))
-
-			lines, encoding = readConfigLines()
-			if lines or self.isNew:
-				if self.isNew:
-					lines = [x.strip() for x in lines]
-					# add new line at the beginning
-					lines.insert(0, newline)
-				else:
-					destlines = []
-					for line in lines:
-						if line.strip() == self.line:
-							destlines.append(newline)
-						else:
-							destlines.append(line)
-					lines = destlines
-				writeConfigLines(lines, encoding)
+		if (self.isNew or self["config"].isChanged()) and not self.saveLine():
+			return
 		self.close()
+
+	def keyToggle(self):
+		self.isDisabled = not self.isDisabled
+		if self.saveLine():
+			self.close()
+		else:
+			self.isDisabled = not self.isDisabled
+
+	def saveLine(self):
+		elements = [
+			config.cccamlineedit.protocol.value,
+			config.cccamlineedit.domain.value,
+			str(config.cccamlineedit.port.value),
+			config.cccamlineedit.username.value,
+			config.cccamlineedit.password.value
+		]
+		newline = " ".join(elements)
+		if config.cccamlineedit.protocol.value == "N:":
+			des = config.cccamlineedit.deskey.value.replace(" ", "")
+			if not fullmatch(r"[0-9a-fA-F]{28}", des):
+				self.session.open(MessageBox, _("The DES key must have 28 hexadecimal digits!"), MessageBox.TYPE_ERROR)
+				return False
+			des = " ".join([des[x:x + 2] for x in range(0, len(des), 2)])
+			# N: 127.0.0.1 10000 dummy dummy 01 02 03 04 05 06 07 08 09 10 11 12 13 14
+			newline = "%s %s" % (newline, des)
+		if self.extras and config.cccamlineedit.protocol.value == self.protocol:
+			newline = "%s %s" % (newline, " ".join(self.extras))
+
+		if self.isDisabled:  # A disabled line is a comment.
+			newline = "#%s" % newline
+
+		lines, encoding = readConfigLines()
+		if lines or self.isNew:
+			if self.isNew:
+				lines = [x.strip() for x in lines]
+				# add new line at the beginning
+				lines.insert(0, newline)
+			else:
+				destlines = []
+				for line in lines:
+					if line.strip() == self.line:
+						destlines.append(newline)
+					else:
+						destlines.append(line)
+				lines = destlines
+			writeConfigLines(lines, encoding)
+		return True
 
 	def keyRemove(self):
 		if not self.isNew:
@@ -646,12 +663,14 @@ class CCcamInfoMain(Screen):
 		lines = readConfigLines()[0]
 		if lines:
 			lines = [x.strip() for x in lines]
-			lines = [x for x in lines if x.startswith('C:') or x.startswith('N:')]
+			lines = [x for x in lines if x.startswith(('C:', 'N:', '#C:', '#N:')) and not (x.startswith("#") and "dummy dummy" in x)]  # Skip the examples of the default configuration.
 			for line in lines:
-				lineElements = line.split()
+				lineElements = line.lstrip("#").split()
 				if len(lineElements) < 5 or not lineElements[2].isdigit():  # Incomplete lines can not be edited.
 					continue
 				lineDescription = "%s %s %s" % (lineElements[0], lineElements[1], lineElements[2])
+				if line.startswith("#"):
+					lineDescription = "%s (%s)" % (lineDescription, _("Disabled"))
 				cfgLines.append((lineDescription, line))
 			cfgLines.append((_("Add new CCcam line"), "newC"))
 			cfgLines.append((_("Add new NewCamd line"), "newN"))
