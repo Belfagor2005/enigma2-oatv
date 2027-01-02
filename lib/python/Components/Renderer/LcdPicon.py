@@ -86,22 +86,21 @@ def onPartitionChange(why, part):
 
 def findLcdPicon(serviceName):
 	global lastLcdPiconPath
-	if lastLcdPiconPath is not None:
-		pngname = join(lastLcdPiconPath, f"{serviceName}.png")
+	try:
+		multiPath = config.picon.mode.value
+	except AttributeError:
+		multiPath = 0  # Use single-path mode when the Picon configuration is incomplete.
+	if multiPath:
+		if lastLcdPiconPath is None:
+			lastLcdPiconPath = getPiconPath()
+		pngname = join(lastLcdPiconPath, f"{serviceName}.png") if lastLcdPiconPath else ""
 		return pngname if exists(pngname) else ""
-	else:
-		path = getPiconPath()
-		if path:
-			lastLcdPiconPath = path
-			pngname = join(lastLcdPiconPath, f"{serviceName}.png")
-			return pngname if exists(pngname) else ""
-		for path in searchPaths:
-			if isdir(path) and not path.startswith("/media/net"):
-				pngname = join(path, f"{serviceName}.png")
-				if exists(pngname):
-					lastLcdPiconPath = path
-					return pngname
-		return ""
+	for path in searchPaths:
+		if not path.startswith("/media/net"):
+			pngname = join(path, f"{serviceName}.png")
+			if exists(pngname):
+				return pngname
+	return ""
 
 
 def getLcdPiconName(serviceName):
