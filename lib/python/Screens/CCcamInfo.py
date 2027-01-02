@@ -3,9 +3,13 @@
 # CCcam Line Editor by egami and OpenATV
 from base64 import b64encode
 from glob import glob
-from os import listdir, remove, rename, system
+from os import listdir, remove
 from os.path import dirname, exists, isfile
+from re import fullmatch
+from shutil import copyfile
 from urllib.parse import urlparse, urlunparse
+
+from twisted.internet.reactor import callFromThread, callInThread
 
 from enigma import RT_HALIGN_LEFT, RT_HALIGN_RIGHT, RT_VALIGN_CENTER, eListboxPythonMultiContent, gFont, loadPNG
 
@@ -24,7 +28,7 @@ from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
 from Screens.Setup import Setup
 from Screens.VirtualKeyBoard import VirtualKeyBoard
-from Tools.Directories import SCOPE_GUISKIN, fileExists, fileReadLines, fileWriteLines, resolveFilename
+from Tools.Directories import SCOPE_GUISKIN, fileExists, resolveFilename
 
 # TOGGLE_SHOW = InfoBar.toggleShow
 
@@ -32,9 +36,7 @@ VERSION = "V3"
 DATE = "01.12.2021"
 CFG = "/etc/CCcam.cfg"
 CFG_path = '/etc'
-global Counter
-Counter = 0
-AuthHeaders = {
+HEADERS = {
 	"User-Agent": "Mozilla/5.0 (Windows NT 6.1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/60.0.3112.113 Safari/537.36",
 }
 #############################################################
@@ -53,61 +55,49 @@ def searchConfig():
 	print("[CCcamInfo] searchConfig CFG=%s" % CFG)
 
 
-def _parse(url):
-	url = url.strip()
-	print("[CCcamInfo]0 url=%s" % url)
-	parsed = urlparse(url)
+def _parse(url):  # Do not print the URL or the headers here, they can contain the password.
+	parsed = urlparse(url.strip())
 	scheme = parsed[0]
 	path = urlunparse(('', '') + parsed[2:])
 	if path == "":
 		path = "/"
-	host, port = parsed[1], 80
-	username = ""
-	password = ""
-	print("[CCcamInfo]1 parsed=%s scheme=%s path=%s host=%s port=%s" % (parsed, scheme, path, host, port))
-	if '@' in host:
-		username, host = host.split('@')
-		if ':' in username:
-			username, password = username.split(':')
-			base64string = "%s:%s" % (username, password)
-			base64string = b64encode(base64string.encode('utf-8'))
-			authHeader = "Basic " + base64string
-			AuthHeaders["Authorization"] = authHeader
+	headers = dict(HEADERS)
+	credentials, separator, host = parsed[1].rpartition("@")
+	username, separator, password = credentials.partition(":")
+	if separator:
+		headers["Authorization"] = "Basic %s" % b64encode(credentials.encode("UTF-8")).decode("ASCII")
+	port = 80
 	if ':' in host:
 		host, port = host.split(':')
 		port = int(port)
-	print("[CCcamInfo]2 parsed=%s scheme=%s path=%s host=%s port=%s" % (parsed, scheme, path, host, port))
-	url = scheme + '://' + host + ':' + str(port) + path
-	print("[CCcamInfo]1 url=%s AuthHeaders=%s" % (url, AuthHeaders))
-	return url, AuthHeaders
+	return "%s://%s:%s%s" % (scheme, host, port, path), headers
 
 
 def getPage(url, callback, errback):
-	from requests import get  # Load HTTP support only when fetching CCcam information.
-	from requests.exceptions import RequestException
+	"""Fetch the page in background thread, then call callback or errback in the main thread"""
+	def fetchPage():
+		from requests import get  # Load HTTP support only when fetching CCcam information.
 
-	global Counter
-	errormsg = ""
-	url, AuthHeaders = _parse(url)
-	print("[CCcamInfo]2 url=%s" % url)
-	try:
-		response = get(url, headers=AuthHeaders)  # to get content after redirection
-		response.raise_for_status()
-	except RequestException as error:
-		print("[CCcamInfo][getPage] incorrect response: %s" % error)
-		if Counter == 0:
-			Counter += 1
-			errormsg = "[CCcamInfo][getPage] incorrect response: %s" % error
-			errback(errormsg)
-		else:
-			data = ""
-			callback(data)
-	else:
 		try:
-			data = response.content.decode(encoding='UTF-8')
-		except Exception:
-			data = response.content.decode(encoding='latin-1')
-		callback(data)
+			pageUrl, headers = _parse(url)
+			print("[CCcamInfo][getPage] url=%s" % pageUrl)
+			response = get(pageUrl, headers=headers, timeout=10)  # to get content after redirection
+			response.raise_for_status()
+			try:
+				data = response.content.decode(encoding='UTF-8')
+			except UnicodeDecodeError:
+				data = response.content.decode(encoding='latin-1')
+		except (OSError, ValueError) as error:  # RequestException is an OSError.
+			print("[CCcamInfo][getPage] incorrect response: %s" % error)
+			callFromThread(pageReceived, errback, "[CCcamInfo][getPage] incorrect response: %s" % error)
+		else:
+			callFromThread(pageReceived, callback, data)
+
+	def pageReceived(function, result):
+		if hasattr(function.__self__, "session"):  # Screen.doClose clears the instance attributes, the screen may be closed before the page is received.
+			function(result)
+
+	callInThread(fetchPage)
 #############################################################
 
 
@@ -158,6 +148,41 @@ def translateBlock(block):
 	return block
 
 #############################################################
+
+
+def readConfigFile(fileName):  # Old configuration files are often not UTF-8.
+	with open(fileName, "rb") as fd:
+		content = fd.read()
+	try:
+		content, encoding = content.decode("UTF-8"), "UTF-8"
+	except UnicodeDecodeError:
+		content, encoding = content.decode("ISO-8859-1"), "ISO-8859-1"
+	return content.replace("\r\n", "\n").replace("\r", "\n"), encoding
+
+
+def writeConfigFile(fileName, content, encoding):
+	try:
+		content = content.encode(encoding)
+	except UnicodeEncodeError:
+		content = content.encode("UTF-8")
+	with open(fileName, "wb") as fd:
+		fd.write(content)
+
+
+def readConfigLines():
+	try:
+		content, encoding = readConfigFile(CFG)
+		return content.splitlines(), encoding
+	except OSError as error:
+		print("[CCcamInfo] read config error: %s" % error)
+		return [], "UTF-8"
+
+
+def writeConfigLines(lines, encoding):
+	try:
+		writeConfigFile(CFG, "\n".join(lines) + "\n", encoding)
+	except OSError as error:
+		print("[CCcamInfo] write config error: %s" % error)
 
 
 def getConfigValue(line):
@@ -229,9 +254,7 @@ else:
 
 def getConfigNameAndContent(fileName):
 	try:
-		f = open(fileName)
-		content = f.read()
-		f.close()
+		content = readConfigFile(fileName)[0]
 	except OSError:
 		content = ""
 
@@ -254,12 +277,13 @@ config.cccamlineedit.domain = NoSave(ConfigText(fixed_size=False))
 config.cccamlineedit.port = NoSave(ConfigNumber())
 config.cccamlineedit.username = NoSave(ConfigText(fixed_size=False))
 config.cccamlineedit.password = NoSave(ConfigText(fixed_size=False))
-config.cccamlineedit.deskey = NoSave(ConfigNumber())
+config.cccamlineedit.deskey = NoSave(ConfigText(fixed_size=False))
 
 
 class CCcamLineEdit(Setup):
 	def __init__(self, session, line):
 		self.line = line
+		self.isNew = line in ("newC", "newN")
 		self.extras = []
 		self.deskey = "0102030405060708091011121314"
 		self.domain = "address.dyndns.org"
@@ -280,18 +304,20 @@ class CCcamLineEdit(Setup):
 			if mysel[0] == "N:":
 				# self.deskey = mysel[5] + mysel[6] + mysel[7] + mysel[8] + mysel[9] + mysel[10] + mysel[11] + mysel[12] + mysel[13] + mysel[14] + mysel[15] + mysel[16] + mysel[17] + mysel[18]
 				self.deskey = "".join(mysel[5:19])
-			self.extras = mysel[19:]
+				self.extras = mysel[19:]
+			else:
+				self.extras = mysel[5:]  # e.g. "no { 0:0:1 }"
 
 		config.cccamlineedit.protocol.value = self.protocol
 		config.cccamlineedit.domain.value = self.domain
 		config.cccamlineedit.port.value = self.port
 		config.cccamlineedit.username.value = self.username
 		config.cccamlineedit.password.value = self.password
-		config.cccamlineedit.deskey.value = int(self.deskey)
+		config.cccamlineedit.deskey.value = self.deskey
 
 		Setup.__init__(self, session=session, setup="CCcamLineEdit")
 		self.setTitle(_("CCcam Line Editor"))
-		if "new" not in self.line:
+		if not self.isNew:
 			self["key_yellow"] = StaticText(_("Remove"))
 			self["cccameditactions"] = HelpableActionMap(self, ["ColorActions"], {
 				"yellow": (self.keyRemove, _("Remove the Line from CCcam.cfg"))
@@ -299,7 +325,7 @@ class CCcamLineEdit(Setup):
 
 	def keySave(self):
 		# TODO isChanged is always true
-		if "new" in self.line or self["config"].isChanged():
+		if self.isNew or self["config"].isChanged():
 			elements = [
 				config.cccamlineedit.protocol.value,
 				config.cccamlineedit.domain.value,
@@ -309,37 +335,39 @@ class CCcamLineEdit(Setup):
 			]
 			newline = " ".join(elements)
 			if config.cccamlineedit.protocol.value == "N:":
-				des = "%028d" % config.cccamlineedit.deskey.value
+				des = config.cccamlineedit.deskey.value.replace(" ", "")
+				if not fullmatch(r"[0-9a-fA-F]{28}", des):
+					self.session.open(MessageBox, _("The DES key must have 28 hexadecimal digits!"), MessageBox.TYPE_ERROR)
+					return
 				des = " ".join([des[x:x + 2] for x in range(0, len(des), 2)])
 				# N: 127.0.0.1 10000 dummy dummy 01 02 03 04 05 06 07 08 09 10 11 12 13 14
-				# des = des[0] + des[1] + " " + des[2] + des[3] + " " + des[4] + des[5] + " " + des[6] + des[7] + " " + des[8] + des[9] + " " + des[10] + des[11] + " " + des[12] + des[13] + " " + des[14] + des[15] + " " + des[16] + des[17] + " " + des[18] + des[19] + " " + des[20] + des[21] + " " + des[22] + des[23] + " " + des[24] + des[25] + " " + des[26] + des[27]
 				newline = "%s %s" % (newline, des)
-				if self.extras:
-					newline = "%s %s" % (newline, " ".join(self.extras))
+			if self.extras and config.cccamlineedit.protocol.value == self.protocol:
+				newline = "%s %s" % (newline, " ".join(self.extras))
 
-			lines = fileReadLines(CFG)
-			if lines:
-				if "new" in self.line:
+			lines, encoding = readConfigLines()
+			if lines or self.isNew:
+				if self.isNew:
 					lines = [x.strip() for x in lines]
 					# add new line at the beginning
 					lines.insert(0, newline)
 				else:
 					destlines = []
 					for line in lines:
-						if line == self.line:
+						if line.strip() == self.line:
 							destlines.append(newline)
 						else:
 							destlines.append(line)
 					lines = destlines
-				fileWriteLines(CFG, lines)
+				writeConfigLines(lines, encoding)
 		self.close()
 
 	def keyRemove(self):
-		if "new" not in self.line:
-			lines = fileReadLines(CFG)
+		if not self.isNew:
+			lines, encoding = readConfigLines()
 			if lines:
-				lines = [line for line in lines if line != self.line]
-				fileWriteLines(CFG, lines)
+				lines = [line for line in lines if line.strip() != self.line]
+				writeConfigLines(lines, encoding)
 		self.close()
 
 
@@ -412,9 +440,7 @@ def CCcamConfigListEntry(file):
 	res = [file]
 
 	try:
-		f = open(CFG)
-		org = f.read()
-		f.close()
+		org = readConfigFile(CFG)[0]
 	except OSError:
 		org = ""
 
@@ -524,9 +550,7 @@ class CCcamInfoMain(Screen):
 		password = None
 
 		try:
-			f = open(CFG)
-
-			for line in f:
+			for line in readConfigFile(CFG)[0].splitlines():
 				if line.startswith('WEBINFO LISTEN PORT :'):
 					port = getConfigValue(line)
 					if port != "":
@@ -537,8 +561,6 @@ class CCcamInfoMain(Screen):
 
 				elif line.startswith('WEBINFO PASSWORD :'):
 					password = getConfigValue(line)
-
-			f.close()
 		except OSError:
 			pass
 
@@ -590,7 +612,7 @@ class CCcamInfoMain(Screen):
 				getPage(self.url + "/entitlements", self.showCCcamEntitlements, self.getWebpageError)
 
 			elif sel == _("ecm.info"):
-				self.session.openWithCallback(self.showEcmInfoFile, CCcamInfoEcmInfoSelection)
+				self.showEcmInfoSelection()
 
 			elif sel == _("Menu config"):
 				self.session.openWithCallback(self.updateMenuList, CCcamInfoMenuConfig)
@@ -621,12 +643,14 @@ class CCcamInfoMain(Screen):
 
 	def showCfgSelection(self):
 		cfgLines = []
-		lines = fileReadLines(CFG)
+		lines = readConfigLines()[0]
 		if lines:
 			lines = [x.strip() for x in lines]
 			lines = [x for x in lines if x.startswith('C:') or x.startswith('N:')]
 			for line in lines:
-				lineElements = line.split(" ")
+				lineElements = line.split()
+				if len(lineElements) < 5 or not lineElements[2].isdigit():  # Incomplete lines can not be edited.
+					continue
 				lineDescription = "%s %s %s" % (lineElements[0], lineElements[1], lineElements[2])
 				cfgLines.append((lineDescription, line))
 			cfgLines.append((_("Add new CCcam line"), "newC"))
@@ -680,18 +704,26 @@ class CCcamInfoMain(Screen):
 
 	def showFile(self, file):
 		try:
-			f = open(file)
+			f = open(file, encoding="UTF-8", errors="replace")
 			content = f.read()
 			f.close()
 		except OSError:
 			content = _("Could not open the file %s!") % file
 
-		self.showInfo(translateBlock(content), " ")
+		self.showInfo(translateBlock(content), _("CCcam ECM Info"))
+
+	def showEcmInfoSelection(self):
+		files = sorted(x for x in listdir("/tmp/") if x.startswith("ecm") and x.endswith(".info"))
+		if files:
+			self.session.openWithCallback(self.showEcmInfoFile, MessageBox, _("Please select a file."), list=[(x, x) for x in files], windowTitle=_("CCcam ECM Info"))
+		else:
+			self.showInfo(_("No ecm.info file found. The softcam only creates it while an encrypted channel is decoded."), _("CCcam ECM Info"))
 
 	def showEcmInfoFile(self, file=None):
-		if file is not None:
+		if file:
 			self.showFile("/tmp/" + file)
-		self.workingFinished()
+		else:
+			self.workingFinished()
 
 	def showCCcamGeneral(self, html):
 		if html.__contains__('<BR><BR>'):
@@ -891,25 +923,6 @@ class CCcamInfoMain(Screen):
 #############################################################
 
 
-class CCcamInfoEcmInfoSelection(Screen):
-	def __init__(self, session):
-		Screen.__init__(self, session)
-		self.setTitle(_("CCcam ECM Info"))
-		items = []
-		tmp = listdir("/tmp/")
-		for x in tmp:
-			if x.endswith('.info') and x.startswith('ecm'):
-				items.append(x)
-		self["list"] = MenuList(items)
-
-		self["actions"] = ActionMap(["CCcamInfoActions"], {"ok": self.ok, "cancel": self.close}, -1)
-
-	def ok(self):
-		self.close(self["list"].getCurrent())
-
-#############################################################
-
-
 class CCcamInfoInfoScreen(Screen):
 	def __init__(self, session, info, set_title):
 		Screen.__init__(self, session)
@@ -1016,7 +1029,7 @@ class CCcamShareViewMenu(Screen):
 
 							while maxdown.startswith(" "):
 								maxdown = maxdown[1:]
-								down = maxdown
+							down = maxdown
 
 							ulevel = str(self.uphop) if self.uphop != -1 else _("All")
 							up = updown[:idx] if self.uphop != -1 else self.uphop
@@ -1599,14 +1612,13 @@ class CCcamInfoConfigSwitcher(Screen):
 		fileName = self["list"].getCurrent()
 		if fileName is not None:
 			fileName = fileName[0]
-			# Delete old backup
-			backupFile = "%s.backup" % CFG
-			if fileExists(backupFile):
-				remove(backupFile)
-			# Create a backup of the original /var/etc/CCcam.cfg file
-			rename(CFG, backupFile)
-			# Now copy the selected cfg file
-			system("cp -f %s %s" % (fileName, CFG))
+			try:
+				if isfile(CFG):  # Create a backup of the original CCcam.cfg file
+					copyfile(CFG, "%s.backup" % CFG)
+				copyfile(fileName, CFG)
+			except OSError as error:
+				print("[CCcamInfo] activate config error: %s" % error)
+				self.session.open(MessageBox, _("Could not save configuration file %s!") % CFG, MessageBox.TYPE_ERROR)
 			self.showConfigs()
 
 	def rename(self):
@@ -1619,24 +1631,19 @@ class CCcamInfoConfigSwitcher(Screen):
 	def renameCallback(self, callback):
 		if callback is not None:
 			try:
-				f = open(self.fileToRename)
-				content = f.read()
-				f.close()
+				content, encoding = readConfigFile(self.fileToRename)
 			except OSError:
 				content = None
 
 			if content is not None:
-				content = content.replace("\r", "\n")
 				if content.startswith("#CONFIGFILE NAME=") and content.__contains__("\n"):
 					idx = content.index("\n")
-					content = content[:idx + 2]
+					content = content[idx + 1:]  # Only remove the old name.
 
 				content = "#CONFIGFILE NAME=%s\n%s" % (callback, content)
 
 				try:
-					f = open(self.fileToRename, "w")
-					f.write(content)
-					f.close()
+					writeConfigFile(self.fileToRename, content, encoding)
 					self.session.open(MessageBox, _("Renamed %s!") % self.fileToRename, MessageBox.TYPE_INFO)
 					self.showConfigs()
 				except OSError:
@@ -1648,9 +1655,7 @@ class CCcamInfoConfigSwitcher(Screen):
 		fileName = self["list"].getCurrent()
 		if fileName is not None:
 			try:
-				f = open(fileName[0])
-				content = f.read()
-				f.close()
+				content = readConfigFile(fileName[0])[0]
 			except OSError:
 				content = _("Could not open the file %s!") % fileName[0]
 			self.session.open(CCcamInfoInfoScreen, content, _("CCcam Config Switcher"))
