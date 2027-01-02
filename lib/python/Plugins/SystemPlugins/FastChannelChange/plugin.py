@@ -304,15 +304,10 @@ class FCCSupport:
 			if self.historyEnable:
 				historyList = self.getHistoryPrevNextList()
 
-			if self.priority == "zapupdown":
-				fccZapDownLen = len(fccZapUpDownList)
-				if fccZapDownLen:
-					size = fccZapDownLen > 2 and 2 or fccZapDownLen
-					self.fccList = fccZapUpDownList[:size]
-					fccZapUpDownList = fccZapUpDownList[size:]
-
+			if self.priority == "zapupdown" and fccZapUpDownList:
+				self.addFCCList(fccZapUpDownList[:2])
 				self.addFCCList(historyList)
-				self.addFCCList(fccZapUpDownList)
+				self.addFCCList(fccZapUpDownList[2:])
 			else:
 				self.addFCCList(historyList)
 				self.addFCCList(fccZapUpDownList)
@@ -325,8 +320,12 @@ class FCCSupport:
 			if len(self.fccList) >= fccListMaxLen:
 				break
 
-			if sref not in self.fccList:
+			if not self.findInFCCList(sref):
 				self.fccList.append(sref)
+
+	def findInFCCList(self, sref):  # The same service can be listed with different names, eServiceReference ignores the name.
+		ref = eServiceReference(sref)
+		return [x for x in self.fccList if eServiceReference(x) == ref]
 
 	def FCCReconfigureFccList(self):
 		stopFCCList = []
@@ -338,8 +337,8 @@ class FCCSupport:
 			if state == 2:  # fcc_state_failed
 				stopFCCList.append(sref)
 
-			elif sref in self.fccList:  # check conflict FCC channel (decoder/prepare)
-				self.fccList.remove(sref)
+			elif found := self.findInFCCList(sref):  # check conflict FCC channel (decoder/prepare)
+				self.fccList.remove(found[0])
 
 			elif state == 0:  # fcc_state_preparing
 				stopFCCList.append(sref)

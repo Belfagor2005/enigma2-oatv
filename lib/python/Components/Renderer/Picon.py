@@ -92,27 +92,26 @@ def onPartitionChange(why, part):
 
 
 def findPicon(serviceName, mode=None):
+	global lastPiconPath
 	try:
-		key = mode if config.picon.mode.value else None
+		multiPath = config.picon.mode.value
 	except AttributeError:
-		key = None  # Use the single-path cache when the Picon configuration is incomplete.
-	cachedPath = piconPathCache.get(key)
-	if cachedPath is not None:
-		pngname = join(cachedPath, f"{serviceName}.png")
+		multiPath = 0  # Use single-path mode when the Picon configuration is incomplete.
+	if multiPath:
+		path = piconPathCache.get(mode)
+		if path is None:
+			path = getPiconPath(mode)
+			if path:
+				setPiconPath(mode, path)
+		pngname = join(path, f"{serviceName}.png") if path else ""
 		return pngname if exists(pngname) else ""
-	else:
-		path = getPiconPath(mode)
-		if path:
-			setPiconPath(key, path)
+	for path in searchPaths:
+		if not path.startswith("/media/net"):
 			pngname = join(path, f"{serviceName}.png")
-			return pngname if exists(pngname) else ""
-		for path in searchPaths:
-			if isdir(path) and not path.startswith("/media/net"):
-				pngname = join(path, f"{serviceName}.png")
-				if exists(pngname):
-					setPiconPath(key, path)
-					return pngname
-		return ""
+			if exists(pngname):
+				lastPiconPath = path
+				return pngname
+	return ""
 
 
 def getChannelSelectionPiconName(serviceName):
