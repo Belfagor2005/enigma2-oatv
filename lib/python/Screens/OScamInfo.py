@@ -36,7 +36,7 @@ MODULE_NAME = __name__.split(".")[-1]
 LOG_OK = compile(r": (found|cache)|cardok", IGNORECASE)
 LOG_ERROR = compile(r"timeout|not found|rejected|error|fail|invalid|needinit", IGNORECASE)
 LOG_WARNING = compile(r"restart|disabled|warning|expired", IGNORECASE)
-STATUS_ERROR = compile(r"error|needinit|unknown|no card|disconnected|^off$", IGNORECASE)
+STATUS_ERROR = compile(r"error|needinit|no card|disconnected|^off$", IGNORECASE)
 HTML_TAG = compile(r"<[^>]*>")
 CONTROL_CHARACTERS = compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 CLIENT_ORDER = {"s": 0, "h": 1, "p": 2, "r": 3, "c": 4, "a": 5}  # Every other type follows.
@@ -284,6 +284,35 @@ class OSCamGlobals():
 			text = _("Invalid response from WebIF.")
 		return False, text
 
+	def fetchReaders(self, params=None):
+		webifok, api, url, signstatus, result = self.openWebIF(part="readerlist", params=params)
+		if not webifok:
+			return False, False, result.decode("UTF-8", "ignore")
+		jsonData = self.parseWebIFJSON(result, (api or "").removesuffix("api"))
+		if jsonData is None:
+			return False, False, _("Invalid response from WebIF.")
+		entries = []
+		for reader in jsonData.get("readers", []):
+			status = HTML_TAG.sub("", reader.get("status", "")).strip()
+			entries.append((unquote_plus(reader.get("label", "")), reader.get("protocol", ""), status, str(reader.get("enabled", "1")) == "1"))
+		names = [entry[0] for entry in entries]
+		entries += [entry for entry in self.fetchConfiguredReaders((api or "").removesuffix("api")) if entry[0] not in names]
+		return True, str(jsonData.get("readonly", "0")) == "1", entries
+
+	def fetchConfiguredReaders(self, cam):  # Some versions do not list the disabled readers.
+		readers = []
+		success, text = self.readConfigFile(f"{cam}.server")
+		for line in text.splitlines() if success else []:
+			line = line.strip()
+			option, separator, value = (x.strip() for x in line.partition("="))
+			if line.lower() == "[reader]":
+				readers.append({})
+			elif line.startswith("["):
+				readers.append(None)
+			elif readers and readers[-1] is not None and separator:
+				readers[-1][option.lower()] = value
+		return [(reader["label"], reader.get("protocol", ""), "", (reader.get("enable") or "1") != "0") for reader in readers if reader and reader.get("label")]
+
 	def hideLogNames(self, line):  # The same data that the client list hides: the IP addresses and the reader that answered.
 		if config.softcam.hideServerName.value:
 			line = sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", lambda match: self.hideText(match.group()), line)
@@ -394,6 +423,10 @@ class OSCamInfo(Screen, OSCamGlobals):
 		self.isLocal = False
 		self._isLocalKey = None
 		self._fetchInProgress = False
+		self.activeRows = []  # The rows of the last status and the matching entries of rulist.
+		self.activeEntries = []
+		self.disabledReaders = []  # (name, protocol), the status does not contain the disabled readers.
+		self.refreshReaders = True
 		self.actionsClosed = False
 		self.camName = camDisplayName(BoxInfo.getItem("CurrentSoftcam"))
 		self["buildinfos"] = StaticText()
@@ -436,6 +469,7 @@ class OSCamInfo(Screen, OSCamGlobals):
 		self.onLayoutFinish.append(self.onLayoutFinished)
 		self.bgColors = parameters.get("OSCamInfoBGcolors", (0x10fcfce1, 0x10f1f6e6, 0x10e2e0ef))
 		self.errorColor = parameters.get("OSCamInfoErrorColor", None if "OSCamInfoBGcolors" in parameters else 0x10f6c9c9)  # Do not mix the default color with the colors of a skin.
+		self.disabledColor = parameters.get("OSCamInfoDisabledColor", self.bgColors[-1] if "OSCamInfoBGcolors" in parameters else 0x10d0d0d0)
 
 	def onLayoutFinished(self):
 		self.showHideKeyOk()
@@ -480,7 +514,12 @@ class OSCamInfo(Screen, OSCamGlobals):
 		self._fetchInProgress = True
 		try:
 			self._updateIsLocal()
-			callFromThread(self._mainDataReceived, *self.openWebIF())
+			answer = self.openWebIF()
+			callFromThread(self._mainDataReceived, *answer)
+			if answer[0] and getattr(self, "refreshReaders", False):  # Only needed after the start and after changes, not for every update.
+				self.refreshReaders = False
+				success, readOnly, readers = self.fetchReaders()
+				callFromThread(self._disabledReadersReceived, [(name, protocol) for name, protocol, status, enabled in readers if not enabled] if success else [])
 		finally:
 			self._fetchInProgress = False
 
@@ -490,6 +529,23 @@ class OSCamInfo(Screen, OSCamGlobals):
 		self.lastWebifOk = webifok
 		self._updateMainUI(webifok, api, url, signstatus, result)
 		self.updateKeyLabels()
+
+	def _disabledReadersReceived(self, disabledReaders):
+		if getattr(self, "actionsClosed", True):
+			return
+		self.disabledReaders = disabledReaders
+		self.updateOutlist()
+
+	def updateOutlist(self):
+		"""Show the active clients, followed by the disabled readers"""
+		activeNames = [entry[1] for entry in self.activeEntries if entry[0] in ["p", "r"]]
+		disabledReaders = [reader for reader in self.disabledReaders if reader[0] not in activeNames]
+		self.rulist = self.activeEntries + [("r", name, 0, {"type": "r", "rname_enc": quote_plus(name), "protocol": protocol, "disabled": True}) for name, protocol in disabledReaders]
+		self["outlist"].updateList(self.activeRows + [(self.disabledColor, "r", name, "", "", "", protocol, "", "", "", "", _("Disabled")) for name, protocol in disabledReaders])
+
+	def getSelectedEntry(self):
+		index = self["outlist"].getSelectedIndex() or 0
+		return self.rulist[index] if 0 <= index < len(self.rulist) else None
 
 	def updateKeyLabels(self):
 		self["key_red"].setText(_("Shutdown %s") % self.camName if self.lastWebifOk else "")
@@ -572,7 +628,10 @@ class OSCamInfo(Screen, OSCamGlobals):
 				outlist.append((bgcolor, currtype, readeruser, au, ip, port, protocol, srinfo, chinfo, lbvaluereader, loginfmt, status))
 			outlist.sort(key=lambda val: CLIENT_ORDER.get(val[1], 6))  # sort according column 'client type' by customized sort order
 			rulist.sort(key=lambda val: CLIENT_ORDER.get(val[0], 6))  # sort according column 'client type' by customized sort order
-			self.rulist = rulist
+			if {entry[1] for entry in self.activeEntries if entry[0] in ["p", "r"]} - {entry[1] for entry in rulist}:
+				self.refreshReaders = True  # A reader is missing, maybe it was disabled in the WebIF.
+			self.activeRows = outlist
+			self.activeEntries = rulist
 			self["buildinfos"].setText("%s | %s | %s" % (version, srvidfile, url))
 			self["extrainfos"].setText("%s" % signed)
 			self["timerinfos"].setText("%s | %s | %s" % (currtime, starttime, runtime))
@@ -583,7 +642,7 @@ class OSCamInfo(Screen, OSCamGlobals):
 			self["camname"].setText("%s" % camname)
 			self["virtuell"].setText("Virtuell memory: %s" % sysinfo.get("%s_vmsize" % tag, na))
 			self["resident"].setText("Resident Set: %s" % sysinfo.get("%s_rsssize" % tag, na))
-			self["outlist"].updateList(outlist)
+			self.updateOutlist()
 			self.displayLog()
 		else:
 			self["buildinfos"].setText(url)
@@ -615,8 +674,8 @@ class OSCamInfo(Screen, OSCamGlobals):
 			self["extrainfos"].setText(_("Unexpected error accessing WebIF: %s") % result)
 
 	def showHideKeyOk(self):
-		idx = self["outlist"].getSelectedIndex()
-		if self.rulist and self.rulist[idx][2] > 0 and self.rulist[idx][0] in ["p", "r"]:
+		entry = self.getSelectedEntry()
+		if entry and entry[2] > 0 and entry[0] in ["p", "r"]:
 			self["key_OK"].setText(_("OK"))
 			self["key_entitlements"].setText(_("Entitlements"))
 		else:
@@ -624,6 +683,7 @@ class OSCamInfo(Screen, OSCamGlobals):
 			self["key_entitlements"].setText("")
 
 	def menuCallback(self):
+		self.refreshReaders = True
 		self._triggerDataUpdate()
 		self.keyCallback()
 
@@ -632,16 +692,20 @@ class OSCamInfo(Screen, OSCamGlobals):
 			self.loop.start(config.oscaminfo.autoUpdate.value * 1000, False)
 
 	def keyOk(self):
-		idx = self["outlist"].getSelectedIndex()
-		if self.rulist and self.rulist[idx][2] > 0 and self.rulist[idx][0] in ["p", "r"]:
+		entry = self.getSelectedEntry()
+		if entry and entry[2] > 0 and entry[0] in ["p", "r"]:
 			self.loop.stop()
-			self.session.openWithCallback(self.keyCallback, OSCamEntitlements, self.rulist[idx][1])
+			self.session.openWithCallback(self.keyCallback, OSCamEntitlements, entry[1])
 
 	def keyDetails(self):
-		idx = self["outlist"].getSelectedIndex()
-		if self.rulist and idx < len(self.rulist):
+		def detailsCallback():
+			self.actionRefreshTimer.start(3000, True)  # A reader that was just changed needs some time to stop or to start.
+			self.menuCallback()
+
+		entry = self.getSelectedEntry()
+		if entry:
 			self.loop.stop()
-			self.session.openWithCallback(self.menuCallback, OSCamInfoDetails, self.rulist[idx][3], self.rulist[idx][1])
+			self.session.openWithCallback(detailsCallback, OSCamInfoDetails, entry[3], entry[1])
 
 	def keyMenu(self):
 		self.session.openWithCallback(self.menuCallback, OSCamInfoSetup)
@@ -1150,9 +1214,11 @@ class OSCamInfoDetails(Screen, OSCamGlobals):
 			<eLabel name="red" position="20,925" size="10,65" backgroundColor="red" zPosition="1" />
 			<eLabel name="green" position="295,925" size="10,65" backgroundColor="green" zPosition="1" />
 			<eLabel name="yellow" position="570,925" size="10,65" backgroundColor="yellow" zPosition="1" />
+			<eLabel name="blue" position="845,925" size="10,65" backgroundColor="blue" zPosition="1" />
 			<widget source="key_red" render="Label" position="40,935" size="245,42" font="Regular;28" halign="left" valign="center" foregroundColor="grey" />
 			<widget source="key_green" render="Label" position="315,935" size="245,42" font="Regular;28" halign="left" valign="center" foregroundColor="grey" />
 			<widget source="key_yellow" render="Label" position="590,935" size="245,42" font="Regular;28" halign="left" valign="center" foregroundColor="grey" />
+			<widget source="key_blue" render="Label" position="865,935" size="245,42" font="Regular;28" halign="left" valign="center" foregroundColor="grey" />
 			<widget source="key_exit" render="Label" position="1135,935" size="150,42" font="Regular;30" halign="center" valign="center" foregroundColor="black" backgroundColor="grey" />
 		</screen>
 		"""
@@ -1167,11 +1233,13 @@ class OSCamInfoDetails(Screen, OSCamGlobals):
 		self.fetchInProgress = False
 		clientType = client.get("type", "")
 		self.isReader = clientType in ["p", "r"]
+		self.isActive = not client.get("disabled", False)  # False when the softcam does not list this reader or client any more.
 		self.canDisconnect = clientType == "c" and "dvbapi" not in client.get("protocol", "").lower()  # OSCam refuses to disconnect DVB-API.
 		self["detailtext"] = ScrollLabel()
-		self["key_red"] = StaticText(_("Disconnect") if self.canDisconnect else "")
-		self["key_green"] = StaticText(_("Restart reader") if self.isReader else "")
+		self["key_red"] = StaticText()
+		self["key_green"] = StaticText()
 		self["key_yellow"] = StaticText(_("Readers/Users"))
+		self["key_blue"] = StaticText()
 		self["key_exit"] = StaticText(_("Exit"))
 		self["actions"] = HelpableActionMap(self, ["NavigationActions", "OkCancelActions", "ColorActions"], {
 			"ok": (self.close, _("Close the screen")),
@@ -1179,15 +1247,17 @@ class OSCamInfoDetails(Screen, OSCamGlobals):
 			"red": (self.keyDisconnect, _("Disconnect this client")),
 			"green": (self.keyRestartReader, _("Restart this reader")),
 			"yellow": (self.keySwitchList, _("Enable or disable readers and users")),
+			"blue": (self.keySwitchReader, _("Enable or disable this reader")),
 			"pageUp": (self["detailtext"].goPageUp, _("Move up a page")),
 			"up": (self["detailtext"].goLineUp, _("Move up a line")),
 			"down": (self["detailtext"].goLineDown, _("Move down a line")),
 			"pageDown": (self["detailtext"].goPageDown, _("Move down a page"))
 			}, prio=1, description=_("OSCamInfo Details Actions"))
-		self["actions"].setEnabledAction("red", self.canDisconnect)
-		self["actions"].setEnabledAction("green", self.isReader)
+		self.updateKeys()
 		self.loop = eTimer()
 		self.loop.callback.append(self._triggerUpdate)
+		self.refreshTimer = eTimer()
+		self.refreshTimer.callback.append(self._triggerUpdate)
 		self.onClose.append(self.closeDetails)
 		self.onLayoutFinish.append(self.onLayoutFinished)
 
@@ -1196,10 +1266,23 @@ class OSCamInfoDetails(Screen, OSCamGlobals):
 		if config.oscaminfo.autoUpdate.value:
 			self.loop.start(config.oscaminfo.autoUpdate.value * 1000, False)
 
+	def updateKeys(self):
+		canDisconnect = self.canDisconnect and self.isActive
+		canRestart = self.isReader and self.isActive
+		self["key_red"].setText(_("Disconnect") if canDisconnect else "")
+		self["key_green"].setText(_("Restart reader") if canRestart else "")
+		self["key_blue"].setText((_("Disable reader") if self.isActive else _("Enable reader")) if self.isReader else "")
+		self["actions"].setEnabledAction("red", canDisconnect)
+		self["actions"].setEnabledAction("green", canRestart)
+		self["actions"].setEnabledAction("blue", self.isReader)
+
 	def showDetails(self):
 		def duration(seconds):
 			return str(timedelta(seconds=int(float(seconds)))) if seconds else ""
 
+		if not self.isActive:
+			self["detailtext"].setText(f"{_('Status')}|{_('Disabled') if self.client.get('disabled') else _('No longer active')}")
+			return
 		request = self.client.get("request", {})
 		times = self.client.get("times", {})
 		connection = self.client.get("connection", {})
@@ -1233,14 +1316,20 @@ class OSCamInfoDetails(Screen, OSCamGlobals):
 	def _triggerUpdate(self):
 		self._request()
 
-	def _request(self, params=None):
+	def _request(self, params=None, part="status"):
 		"""Fetch the status in background thread, params are the parameters of an action"""
 		def fetchStatus():
 			webifok, client, readOnly, message = False, None, False, ""
 			try:
 				webifok, client, readOnly, message = self.fetchClient(current)
 				if params and webifok and not readOnly and (client or self.isReader):  # Many versions execute the command even if the WebIF is read only.
-					webifok, client, readOnly, message = self.fetchClient(current, params)
+					if part == "status":
+						webifok, client, readOnly, message = self.fetchClient(current, params)
+					else:
+						webifok, api, url, signstatus, result = self.openWebIF(part=part, params=params)
+						message = "" if webifok else result.decode("UTF-8", "ignore")
+						if webifok:
+							webifok, client, readOnly, message = self.fetchClient(current)
 			finally:
 				callFromThread(self._statusReceived, params is not None, webifok, client, readOnly, message)
 
@@ -1259,15 +1348,19 @@ class OSCamInfoDetails(Screen, OSCamGlobals):
 		return True, self.findClient(current, jsonData.get("status", {}).get("client", [])), str(jsonData.get("readonly", "0")) == "1", ""
 
 	def findClient(self, current, clients):
-		keys = ("type", "rname_enc") if current.get("type", "") in ["p", "r"] else ("thid",)  # A restarted reader has a new thread.
-		return next((client for client in clients if all(client.get(key) == current.get(key) for key in keys)), None)
+		if current.get("type", "") in ["p", "r"]:  # A restarted reader has a new thread.
+			name = unquote_plus(current.get("rname_enc", ""))
+			return next((client for client in clients if client.get("type", "") in ["p", "r"] and unquote_plus(client.get("rname_enc", "")) == name), None)
+		return next((client for client in clients if client.get("thid") == current.get("thid")), None)
 
 	def _statusReceived(self, isAction, webifok, client, readOnly, message):
 		if getattr(self, "detailsClosed", True):
 			return
 		self.fetchInProgress = False
-		if client:
-			self.client = client
+		if webifok:
+			self.client = client or self.client  # Keep the old data, a disabled reader can be enabled again.
+			self.isActive = client is not None
+			self.updateKeys()
 			self.showDetails()
 		if isAction:
 			if not webifok:
@@ -1276,6 +1369,8 @@ class OSCamInfoDetails(Screen, OSCamGlobals):
 				self.session.open(MessageBox, _("The command was not executed: the WebIF is read only."), MessageBox.TYPE_ERROR, timeout=5)
 			elif self.canDisconnect:
 				self.close()
+			else:
+				self.refreshTimer.start(3000, True)  # The reader needs some time to stop or to start.
 
 	def keyDisconnect(self):
 		def disconnectCallback(answer):
@@ -1293,12 +1388,25 @@ class OSCamInfoDetails(Screen, OSCamGlobals):
 		if self.isReader:
 			self.session.openWithCallback(restartCallback, MessageBox, _("Do you really want to restart the reader '%s'?") % self.name, MessageBox.TYPE_YESNO, timeout=10, default=False)
 
+	def keySwitchReader(self):
+		def switchCallback(answer):
+			if answer:
+				self._request({"action": "enable" if enable else "disable", "label": self.name}, part="readerlist")
+
+		if self.isReader:
+			enable = not self.isActive
+			if enable:
+				switchCallback(True)
+			else:
+				self.session.openWithCallback(switchCallback, MessageBox, _("Do you really want to disable '%s'?") % self.name, MessageBox.TYPE_YESNO, timeout=10, default=False)
+
 	def keySwitchList(self):
-		self.session.open(OSCamInfoSwitchList)
+		self.session.openWithCallback(self._triggerUpdate, OSCamInfoSwitchList)
 
 	def closeDetails(self):
 		self.detailsClosed = True
 		self.loop.stop()
+		self.refreshTimer.stop()
 
 
 class OSCamInfoSwitchList(Screen, OSCamGlobals):
@@ -1344,6 +1452,8 @@ class OSCamInfoSwitchList(Screen, OSCamGlobals):
 			"green": (self.keySwitch, _("Enable or disable the selected entry")),
 			"yellow": (self.keyMode, _("Change between readers and users"))
 			}, prio=1, description=_("OSCamInfo Readers and Users Actions"))
+		self.refreshTimer = eTimer()
+		self.refreshTimer.callback.append(self._request)
 		self.onClose.append(self.closeList)
 		self.onLayoutFinish.append(self.onLayoutFinished)
 
@@ -1380,35 +1490,6 @@ class OSCamInfoSwitchList(Screen, OSCamGlobals):
 			self.requestInProgress = True
 			callInThread(fetchList)
 
-	def fetchReaders(self, params=None):
-		webifok, api, url, signstatus, result = self.openWebIF(part="readerlist", params=params)
-		if not webifok:
-			return False, False, result.decode("UTF-8", "ignore")
-		jsonData = self.parseWebIFJSON(result, (api or "").removesuffix("api"))
-		if jsonData is None:
-			return False, False, _("Invalid response from WebIF.")
-		entries = []
-		for reader in jsonData.get("readers", []):
-			status = HTML_TAG.sub("", reader.get("status", "")).strip()
-			entries.append((unquote_plus(reader.get("label", "")), reader.get("protocol", ""), status, str(reader.get("enabled", "1")) == "1"))
-		names = [entry[0] for entry in entries]
-		entries += [entry for entry in self.fetchConfiguredReaders((api or "").removesuffix("api")) if entry[0] not in names]
-		return True, str(jsonData.get("readonly", "0")) == "1", entries
-
-	def fetchConfiguredReaders(self, cam):  # Some versions do not list the disabled readers.
-		readers = []
-		success, text = self.readConfigFile(f"{cam}.server")
-		for line in text.splitlines() if success else []:
-			line = line.strip()
-			option, separator, value = (x.strip() for x in line.partition("="))
-			if line.lower() == "[reader]":
-				readers.append({})
-			elif line.startswith("["):
-				readers.append(None)
-			elif readers and readers[-1] is not None and separator:
-				readers[-1][option.lower()] = value
-		return [(reader["label"], reader.get("protocol", ""), "", (reader.get("enable") or "1") != "0") for reader in readers if reader and reader.get("label")]
-
 	def fetchUsers(self, params=None):
 		webifok, api, url, signstatus, result = self.openWebIF(part="userstats", fmt="html", params=params)
 		if not webifok:
@@ -1442,12 +1523,16 @@ class OSCamInfoSwitchList(Screen, OSCamGlobals):
 			self.updateTitle()
 			self.updateKeys()
 		if not success:
+			if name is None and self.entries:  # Only the refresh after an action failed.
+				return
 			message = _("Unexpected error accessing WebIF: %s") % entries
 		elif name is not None and readOnly:
 			message = _("The command was not executed: the WebIF is read only.")
 		elif name is not None and (name, enable) not in [(entry[0], entry[3]) for entry in entries]:
 			message = _("'%s' was not changed.") % name
 		else:
+			if name is not None:
+				self.refreshTimer.start(3000, True)  # A reader that was just enabled needs some time to connect.
 			return
 		self.session.open(MessageBox, message, MessageBox.TYPE_ERROR, timeout=5)
 
@@ -1473,6 +1558,7 @@ class OSCamInfoSwitchList(Screen, OSCamGlobals):
 
 	def closeList(self):
 		self.listClosed = True
+		self.refreshTimer.stop()
 
 
 class OSCamInfoLog(Screen, OSCamGlobals):
