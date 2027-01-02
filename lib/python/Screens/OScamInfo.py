@@ -39,6 +39,10 @@ LOG_WARNING = compile(r"restart|disabled|warning|expired", IGNORECASE)
 STATUS_ERROR = compile(r"error|needinit|no card|disconnected|^off$", IGNORECASE)
 HTML_TAG = compile(r"<[^>]*>")
 CONTROL_CHARACTERS = compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+CONFIG_OPTION = compile(r"^(\s*[#;]*\s*)([\w-]+)(\s*=\s*)(.*\S)")
+SECRET_OPTION = compile(r"pwd|pass|key|pin|boxid|nuid|nodeid|aes|^k1_|^ins\d|^mod\d|^data\d|secret|token|cwpk", IGNORECASE)
+SECRET_VALUE = compile(r"\b[0-9a-f]{32,}\b|\b(?:[0-9a-f]{2}[ :]){15,}[0-9a-f]{2}\b", IGNORECASE)
+SECRET_LINE = compile(r"^(\s*[#;]*\s*[CFLN]\s*:).+", IGNORECASE)  # Lines of other softcams, e.g. "C: host port user password".
 CLIENT_ORDER = {"s": 0, "h": 1, "p": 2, "r": 3, "c": 4, "a": 5}  # Every other type follows.
 
 
@@ -312,6 +316,14 @@ class OSCamGlobals():
 			elif readers and readers[-1] is not None and separator:
 				readers[-1][option.lower()] = value
 		return [(reader["label"], reader.get("protocol", ""), "", (reader.get("enable") or "1") != "0") for reader in readers if reader and reader.get("label")]
+
+	def hideSecrets(self, line):  # Passwords and keys are never shown.
+		match = CONFIG_OPTION.match(line)
+		if match and SECRET_OPTION.search(match.group(2)):
+			line = f"{match.group(1)}{match.group(2)}{match.group(3)}********"
+		elif match and match.group(2).lower() == "device" and not match.group(4).startswith("/"):
+			line = f"{match.group(1)}{match.group(2)}{match.group(3)}{self.hideText(match.group(4))}"
+		return self.hideLogNames(SECRET_VALUE.sub("********", SECRET_LINE.sub(r"\1 ********", line)))
 
 	def hideLogNames(self, line):  # The same data that the client list hides: the IP addresses and the reader that answered.
 		if config.softcam.hideServerName.value:
@@ -1429,8 +1441,10 @@ class OSCamInfoSwitchList(Screen, OSCamGlobals):
 			</widget>
 			<eLabel name="green" position="20,925" size="10,65" backgroundColor="green" zPosition="1" />
 			<eLabel name="yellow" position="320,925" size="10,65" backgroundColor="yellow" zPosition="1" />
+			<eLabel name="blue" position="620,925" size="10,65" backgroundColor="blue" zPosition="1" />
 			<widget source="key_green" render="Label" position="40,935" size="270,42" font="Regular;30" halign="left" valign="center" foregroundColor="grey" />
 			<widget source="key_yellow" render="Label" position="340,935" size="270,42" font="Regular;30" halign="left" valign="center" foregroundColor="grey" />
+			<widget source="key_blue" render="Label" position="640,935" size="270,42" font="Regular;30" halign="left" valign="center" foregroundColor="grey" />
 			<widget source="key_exit" render="Label" position="1135,935" size="150,42" font="Regular;30" halign="center" valign="center" foregroundColor="black" backgroundColor="grey" />
 		</screen>
 		"""
@@ -1446,11 +1460,13 @@ class OSCamInfoSwitchList(Screen, OSCamGlobals):
 		self["switchlist"] = List([])
 		self["key_green"] = StaticText()
 		self["key_yellow"] = StaticText()
+		self["key_blue"] = StaticText(_("Files"))
 		self["key_exit"] = StaticText(_("Exit"))
 		self["actions"] = HelpableActionMap(self, ["OkCancelActions", "ColorActions"], {
 			"cancel": (self.close, _("Close the screen")),
 			"green": (self.keySwitch, _("Enable or disable the selected entry")),
-			"yellow": (self.keyMode, _("Change between readers and users"))
+			"yellow": (self.keyMode, _("Change between readers and users")),
+			"blue": (self.keyFiles, _("Show the configuration files"))
 			}, prio=1, description=_("OSCamInfo Readers and Users Actions"))
 		self.refreshTimer = eTimer()
 		self.refreshTimer.callback.append(self._request)
@@ -1556,9 +1572,83 @@ class OSCamInfoSwitchList(Screen, OSCamGlobals):
 		self.updateKeys()
 		self._request()
 
+	def keyFiles(self):
+		self.session.open(OSCamInfoFiles)
+
 	def closeList(self):
 		self.listClosed = True
 		self.refreshTimer.stop()
+
+
+class OSCamInfoFiles(Screen, OSCamGlobals):
+	skin = """
+		<screen name="OSCamInfoFiles" position="center,center" size="1920,1080" backgroundColor="#10101010" title="OSCamInfo Files" flags="wfNoBorder" resolution="1920,1080">
+			<widget source="Title" render="Label" position="15,15" size="1605,60" font="Regular;40" halign="left" valign="center" foregroundColor="white" backgroundColor="#10101010" />
+			<widget source="filelines" render="Listbox" position="15,85" size="1890,910" font="Regular;26" itemHeight="35" foregroundColor="black" backgroundColor="#10ECEAF6" foregroundColorSelected="white" backgroundColorSelected="#10486a94" halign="left" valign="center" scrollbarMode="showOnDemand">
+				<convert type="StringList" />
+			</widget>
+			<eLabel name="red" position="20,1010" size="10,65" backgroundColor="red" zPosition="1" />
+			<eLabel name="green" position="320,1010" size="10,65" backgroundColor="green" zPosition="1" />
+			<eLabel name="yellow" position="620,1010" size="10,65" backgroundColor="yellow" zPosition="1" />
+			<widget source="key_red" render="Label" position="40,1020" size="270,42" font="Regular;30" halign="left" valign="center" foregroundColor="grey" />
+			<widget source="key_green" render="Label" position="340,1020" size="270,42" font="Regular;30" halign="left" valign="center" foregroundColor="grey" />
+			<widget source="key_yellow" render="Label" position="640,1020" size="270,42" font="Regular;30" halign="left" valign="center" foregroundColor="grey" />
+			<widget source="key_exit" render="Label" position="1755,1020" size="150,42" font="Regular;30" halign="center" valign="center" foregroundColor="black" backgroundColor="grey" />
+		</screen>
+		"""
+
+	def __init__(self, session):
+		Screen.__init__(self, session)
+		self.skinName = "OSCamInfoFiles"
+		self.filesClosed = False
+		cam = camDisplayName(BoxInfo.getItem("CurrentSoftcam")).lower()
+		self.files = [f"{cam}.{extension}" for extension in ("conf", "server", "user")]
+		self.fileName = self.files[0]
+		self.lines = []
+		self["filelines"] = List([])
+		self["key_red"] = StaticText(self.files[0])
+		self["key_green"] = StaticText(self.files[1])
+		self["key_yellow"] = StaticText(self.files[2])
+		self["key_exit"] = StaticText(_("Exit"))
+		self["actions"] = HelpableActionMap(self, ["OkCancelActions", "ColorActions"], {
+			"ok": (self.keyOk, _("Show the complete line")),
+			"cancel": (self.close, _("Close the screen")),
+			"red": (boundFunction(self.showFile, self.files[0]), _("Show '%s'") % self.files[0]),
+			"green": (boundFunction(self.showFile, self.files[1]), _("Show '%s'") % self.files[1]),
+			"yellow": (boundFunction(self.showFile, self.files[2]), _("Show '%s'") % self.files[2])
+			}, prio=1, description=_("OSCamInfo Files Actions"))
+		self.onClose.append(self.closeFiles)
+		self.onLayoutFinish.append(self.onLayoutFinished)
+
+	def onLayoutFinished(self):
+		self.showFile(self.fileName)
+
+	def showFile(self, fileName):
+		def fetchFile():
+			success, text = False, ""
+			try:
+				success, text = self.readConfigFile(fileName)
+			finally:
+				callFromThread(self._fileReceived, fileName, success, text)
+
+		self.fileName = fileName
+		callInThread(fetchFile)
+
+	def _fileReceived(self, fileName, success, text):
+		if getattr(self, "filesClosed", True) or fileName != self.fileName:
+			return
+		self.setTitle(f"OSCamInfo: {fileName} ({_('read only')})")
+		self.lines = [self.hideSecrets(line.replace("\t", "    ")) for line in text.splitlines()] if success else [_("Unexpected error accessing WebIF: %s") % text]
+		self["filelines"].setList(self.lines)
+		self["filelines"].setIndex(0)
+
+	def keyOk(self):
+		index = self["filelines"].getSelectedIndex() or 0
+		if index < len(self.lines) and self.lines[index].strip():
+			self.session.open(MessageBox, self.lines[index], MessageBox.TYPE_INFO)
+
+	def closeFiles(self):
+		self.filesClosed = True
 
 
 class OSCamInfoLog(Screen, OSCamGlobals):
